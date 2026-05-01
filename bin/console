@@ -1,0 +1,171 @@
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
+
+define('ROOT_PATH', dirname(__DIR__));
+
+require_once ROOT_PATH . '/src/Core/Autoloader.php';
+\TubeDeskSpace\Core\Autoloader::register();
+require_once ROOT_PATH . '/src/Support/helpers.php';
+
+use TubeDeskSpace\Support\Env;
+use TubeDeskSpace\Support\Config;
+use TubeDeskSpace\Infrastructure\Database\Connection;
+use TubeDeskSpace\Infrastructure\Database\Migrator;
+use TubeDeskSpace\Infrastructure\Security\Hasher;
+
+Env::load(ROOT_PATH . '/.env');
+Config::load(ROOT_PATH . '/config');
+Connection::configure(Config::get('database.connections.mysql'));
+
+$command = $argv[1] ?? 'help';
+$args    = array_slice($argv, 2);
+
+function line(string $msg = ''): void { echo $msg . "\n"; }
+function ok(string $msg): void   { line("  \033[32m✓\033[0m {$msg}"); }
+function err(string $msg): void  { line("  \033[31m✗\033[0m {$msg}"); }
+function info(string $msg): void { line("  \033[36m▸\033[0m {$msg}"); }
+
+match ($command) {
+    'key:generate'       => cmd_key_generate(),
+    'db:create'          => cmd_db_create(),
+    'migrate'            => cmd_migrate(),
+    'migrate:rollback'   => cmd_migrate_rollback((int)($args[0] ?? 1)),
+    'migrate:fresh'      => cmd_migrate_fresh(),
+    'migrate:status'     => cmd_migrate_status(),
+    'migrate:make'       => cmd_migrate_make($args[0] ?? null),
+    'user:create-admin'  => cmd_create_admin(),
+    'module:list'        => cmd_module_list(),
+    'module:toggle'      => cmd_module_toggle($args[0] ?? null, $args[1] ?? 'active'),
+    default              => cmd_help(),
+};
+
+function cmd_key_generate(): void {
+    $key    = base64_encode(random_bytes(32));
+    $pepper = base64_encode(random_bytes(32));
+    $env    = ROOT_PATH . '/.env';
+    if (!is_file($env)) { err('.env não encontrado. Rode: cp .env.example .env'); exit(1); }
+    $content = file_get_contents($env);
+    $content = preg_replace('/^APP_KEY=.*/m',    "APP_KEY={$key}",    $content);
+    $content = preg_replace('/^APP_PEPPER=.*/m', "APP_PEPPER={$pepper}", $content);
+    file_put_contents($env, $content);
+    ok("APP_KEY gerada");
+    ok("APP_PEPPER gerado");
+}
+
+function cmd_db_create(): void {
+    $c  = Config::get('database.connections.mysql');
+    $pdo = new PDO("mysql:host={$c['host']};port={$c['port']}", $c['username'], $c['password']);
+    $pdo->exec("CREATE DATABASE IF NOT EXISTS `{$c['database']}` CHARACTER SET {$c['charset']} COLLATE {$c['collation']}");
+    ok("Banco '{$c['database']}' pronto");
+}
+
+function cmd_migrate(): void {
+    $m = new Migrator(ROOT_PATH . '/database/migrations');
+    $count = $m->run();
+    line(""); ok("{$count} migration(s) executada(s)");
+}
+
+function cmd_migrate_rollback(int $steps): void {
+    $m = new Migrator(ROOT_PATH . '/database/migrations');
+    $count = $m->rollback($steps);
+    line(""); ok("{$count} migration(s) revertida(s)");
+}
+
+function cmd_migrate_fresh(): void {
+    info("Dropando todas as tabelas...");
+    $m = new Migrator(ROOT_PATH . '/database/migrations');
+    $count = $m->fresh();
+    line(""); ok("{$count} migration(s) executada(s)");
+}
+
+function cmd_migrate_status(): void {
+    $m = new Migrator(ROOT_PATH . '/database/migrations');
+    line("");
+    printf("  %-55s %-10s %s\n", "Migration", "Status", "Batch");
+    line("  " . str_repeat('-', 80));
+    foreach ($m->status() as $row) {
+        printf("  %-55s %-10s %s\n",
+            $row['name'],
+            $row['ran'] ? "\033[32mOK\033[0m" : "\033[33mpendente\033[0m",
+            $row['batch'] ?? '-'
+        );
+    }
+    line("");
+}
+
+function cmd_migrate_make(?string $name): void {
+    if (!$name) { err("Uso: php bin/console migrate:make <nome>"); exit(1); }
+    $ts   = date('Y_m_d_His');
+    $file = ROOT_PATH . "/database/migrations/{$ts}_{$name}.php";
+    $stub = "<?php\ndeclare(strict_types=1);\n\nuse TubeDeskSpace\\Infrastructure\\Database\\Connection;\nuse TubeDeskSpace\\Infrastructure\\Database\\Migration;\n\nreturn new class implements Migration {\n    public function up(): void {\n        Connection::query(\"\n            CREATE TABLE IF NOT EXISTS example (\n                id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n                created_at DATETIME DEFAULT CURRENT_TIMESTAMP\n            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4\n        \");\n    }\n    public function down(): void {\n        Connection::query(\"DROP TABLE IF EXISTS example\");\n    }\n};\n";
+    file_put_contents($file, $stub);
+    ok("Migration criada: database/migrations/" . basename($file));
+}
+
+function cmd_create_admin(): void {
+    echo "  Nome: ";    $name  = trim(fgets(STDIN));
+    echo "  E-mail: ";  $email = trim(fgets(STDIN));
+    echo "  Senha: ";   $pass  = trim(fgets(STDIN));
+    if (!$name || !$email || !$pass) { err("Todos os campos obrigatórios."); exit(1); }
+
+    $hasher = new Hasher(env('APP_PEPPER', ''));
+    $hash   = $hasher->hash($pass);
+
+    Connection::query(
+        "INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, 'admin')
+         ON DUPLICATE KEY UPDATE password = VALUES(password), role = 'admin'",
+        [$name, $email, $hash]
+    );
+    $user = Connection::fetch('SELECT id FROM users WHERE email = ?', [$email]);
+    Connection::query('INSERT IGNORE INTO wallets (user_id, plan_id, balance) VALUES (?, 1, 1000)', [$user['id']]);
+    ok("Admin criado: {$email}");
+}
+
+function cmd_module_list(): void {
+    line("");
+    foreach (glob(ROOT_PATH . '/modules/*/module.json') as $json) {
+        $data = json_decode(file_get_contents($json), true);
+        $row = Connection::fetch('SELECT status FROM modules WHERE module_id = ?', [$data['id']]);
+        $status = $row['status'] ?? ($data['status'] ?? 'inactive');
+        printf("  %-20s v%-8s  %s\n", $data['id'], $data['version'] ?? '1.0', $status);
+    }
+    line("");
+}
+
+function cmd_module_toggle(?string $id, string $status): void {
+    if (!$id) { err("Uso: php bin/console module:toggle <id> [active|inactive|maintenance]"); exit(1); }
+    if (!in_array($status, ['active','inactive','maintenance'], true)) { err("Status inválido."); exit(1); }
+    Connection::query(
+        "INSERT INTO modules (module_id, status) VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE status = VALUES(status)",
+        [$id, $status]
+    );
+    ok("Módulo '{$id}' → {$status}");
+}
+
+function cmd_help(): void {
+    line("");
+    line("  \033[1mTubeDeskSpace — Console\033[0m");
+    line("");
+    line("  Uso: php bin/console <comando> [args]");
+    line("");
+    line("  \033[33mSetup\033[0m");
+    line("    key:generate               Gera APP_KEY e APP_PEPPER no .env");
+    line("    db:create                  Cria o banco de dados");
+    line("");
+    line("  \033[33mMigrations\033[0m");
+    line("    migrate                    Executa migrations pendentes");
+    line("    migrate:rollback [N]       Reverte N batches (padrão 1)");
+    line("    migrate:fresh              Dropa tudo e recria");
+    line("    migrate:status             Lista status de cada migration");
+    line("    migrate:make <nome>        Cria nova migration");
+    line("");
+    line("  \033[33mUsuários\033[0m");
+    line("    user:create-admin          Cria usuário admin (interativo)");
+    line("");
+    line("  \033[33mMódulos\033[0m");
+    line("    module:list                Lista módulos encontrados");
+    line("    module:toggle <id> <st>    Altera status (active|inactive|maintenance)");
+    line("");
+}

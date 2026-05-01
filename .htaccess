@@ -1,0 +1,12 @@
+# Bloqueia acesso direto a tudo fora de public/
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule ^(.*)$ public/$1 [L]
+</IfModule>
+
+# Defesa em profundidade: bloqueia pastas sensíveis
+<IfModule mod_authz_core.c>
+    <DirectoryMatch "^.*/(src|config|storage|database|bin|tests|modules|vendor|resources)/">
+        Require all denied
+    </DirectoryMatch>
+</IfModule>
